@@ -25,8 +25,8 @@ Convert an image to monochrome ASCII art by matching each cell's brightness
 to a character's ink coverage. Use - as FILE for stdin.
 
 Options:
-  -w, --width N        width in characters (default: terminal width, or 100)
-      --height N       height in rows (default: keep aspect ratio)
+  -W, --width N        width in characters (default: terminal width, or 100)
+  -H, --height N       height in rows (default: keep aspect ratio)
   -o, --out FILE       save to FILE; .png and .jpg save an image, anything
                        else saves text
       --chars SET      characters to draw with (default: all printable ASCII)
@@ -35,9 +35,9 @@ Options:
 
 Examples:
   ascii-pix photo.jpg
-  ascii-pix -w 120 photo.png
+  ascii-pix -W 120 photo.png
   cat photo.jpg | ascii-pix -
-  ascii-pix -w 120 -o art.png photo.png
+  ascii-pix -W 120 -o art.png photo.png
 `, defaultAspect)
 }
 
@@ -58,8 +58,9 @@ func newFlagSet(cfg *config) *flag.FlagSet {
 	flags := flag.NewFlagSet("ascii-pix", flag.ExitOnError)
 	flags.Usage = func() { printUsage(flags.Output()) }
 	flags.IntVar(&cfg.width, "width", 0, "")
-	flags.IntVar(&cfg.width, "w", 0, "")
+	flags.IntVar(&cfg.width, "W", 0, "")
 	flags.IntVar(&cfg.height, "height", 0, "")
+	flags.IntVar(&cfg.height, "H", 0, "")
 	flags.StringVar(&cfg.output, "out", "", "")
 	flags.StringVar(&cfg.output, "o", "", "")
 	flags.StringVar(&cfg.charset, "chars", "", "")

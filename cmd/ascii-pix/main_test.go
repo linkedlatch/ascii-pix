@@ -11,10 +11,10 @@ func TestParseFlagsShortAndLongNames(t *testing.T) {
 		args []string
 		want config
 	}{
-		{[]string{"-w", "80", "-o", "out.txt", "a.png"}, config{width: 80, output: "out.txt"}},
-		{[]string{"--width", "80", "--out", "out.txt", "a.png"}, config{width: 80, output: "out.txt"}},
+		{[]string{"-W", "80", "-H", "30", "-o", "out.txt", "a.png"}, config{width: 80, height: 30, output: "out.txt"}},
+		{[]string{"--width", "80", "--height", "30", "--out", "out.txt", "a.png"}, config{width: 80, height: 30, output: "out.txt"}},
 		{[]string{"-width", "80", "a.png", "--width=40"}, config{width: 40}},
-		{[]string{"--width", "20", "-w", "60", "a.png"}, config{width: 60}},
+		{[]string{"--width", "20", "-W", "60", "a.png"}, config{width: 60}},
 	}
 	for _, c := range cases {
 		cfg, err := parseFlags(c.args)
@@ -22,8 +22,8 @@ func TestParseFlagsShortAndLongNames(t *testing.T) {
 			t.Errorf("parseFlags(%v): %v", c.args, err)
 			continue
 		}
-		if cfg.input != "a.png" || cfg.width != c.want.width || cfg.output != c.want.output {
-			t.Errorf("parseFlags(%v) = %+v, want width=%d out=%q", c.args, cfg, c.want.width, c.want.output)
+		if cfg.input != "a.png" || cfg.width != c.want.width || cfg.height != c.want.height || cfg.output != c.want.output {
+			t.Errorf("parseFlags(%v) = %+v, want width=%d height=%d out=%q", c.args, cfg, c.want.width, c.want.height, c.want.output)
 		}
 	}
 }

@@ -28,18 +28,18 @@ Use `-` as `FILE` to read from stdin. Options may come before or after `FILE`; i
 
 ```sh
 ./ascii-pix photo.jpg
-./ascii-pix -w 120 photo.png
+./ascii-pix -W 120 photo.png
 cat photo.jpg | ./ascii-pix -
-./ascii-pix -w 100 -o art.txt photo.png
-./ascii-pix -w 120 -o art.png photo.png
+./ascii-pix -W 100 -o art.txt photo.png
+./ascii-pix -W 120 -o art.png photo.png
 ```
 
 ## Options
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
-| `-w`, `--width N` | terminal width, or `100` | Width in characters |
-| `--height N` | keep aspect ratio | Height in rows |
+| `-W`, `--width N` | terminal width, or `100` | Width in characters |
+| `-H`, `--height N` | keep aspect ratio | Height in rows |
 | `-o`, `--out FILE` | stdout | Save to `FILE`; `.png`/`.jpg` save an image, any other extension saves text |
 | `--chars SET` | all printable ASCII | Characters to draw with (space through `~`) |
 | `--aspect N` | `0.5` | Width-to-height ratio of your terminal font |
