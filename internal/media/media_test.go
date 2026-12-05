@@ -2,16 +2,11 @@ package media
 
 import (
 	"bytes"
-	"context"
 	"encoding/binary"
-	"errors"
-	"hash/crc32"
 	"image"
 	"image/color"
-	"image/gif"
 	"image/jpeg"
 	"image/png"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,51 +14,80 @@ import (
 	"testing"
 )
 
-func TestDetectAndDecodePNG(t *testing.T) {
+func requireFFmpeg(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("ffprobe not installed")
+	}
+}
+
+func TestProbeAndDecodePNG(t *testing.T) {
+	requireFFmpeg(t)
+
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sample.png")
 
 	img := image.NewRGBA(image.Rect(0, 0, 32, 16))
-	for y := 0; y < 16; y++ {
-		for x := 0; x < 32; x++ {
+	for y := range 16 {
+		for x := range 32 {
 			img.SetRGBA(x, y, color.RGBA{R: uint8(x * 8), G: uint8(y * 16), B: 128, A: 255})
 		}
 	}
-	f, err := os.Create(path)
-	if err != nil {
+	if err := SaveImage(path, img); err != nil {
 		t.Fatal(err)
 	}
-	if err := png.Encode(f, img); err != nil {
-		_ = f.Close()
+
+	ctx := t.Context()
+	info, err := Probe(ctx, path)
+	if err != nil {
+		t.Fatalf("Probe(png): %v", err)
+	}
+	if info.Width != 32 || info.Height != 16 {
+		t.Fatalf("Probe(png) size = %dx%d, want 32x16", info.Width, info.Height)
+	}
+
+	rgb, err := DecodeFrame(ctx, path, 16, 8)
+	if err != nil {
+		t.Fatalf("DecodeFrame(png): %v", err)
+	}
+	if len(rgb) != 16*8*3 {
+		t.Fatalf("decoded len = %d, want %d", len(rgb), 16*8*3)
+	}
+
+	transPath := filepath.Join(dir, "transparent.png")
+	if err := SaveImage(transPath, image.NewNRGBA(image.Rect(0, 0, 2, 2))); err != nil {
 		t.Fatal(err)
 	}
-	_ = f.Close()
-
-	ctx := context.Background()
-	kind, err := DetectKind(ctx, path)
+	blk, err := DecodeFrame(ctx, transPath, 2, 2)
 	if err != nil {
-		t.Fatalf("DetectKind: %v", err)
+		t.Fatalf("DecodeFrame(transparent, black): %v", err)
 	}
-	if kind != KindImage {
-		t.Fatalf("DetectKind(png) = %v, want KindImage", kind)
-	}
-
-	decoded, err := DecodeImage(ctx, path)
-	if err != nil {
-		t.Fatalf("DecodeImage: %v", err)
-	}
-	if decoded.Bounds().Dx() != 32 || decoded.Bounds().Dy() != 16 {
-		t.Fatalf("decoded size = %v, want 32x16", decoded.Bounds())
+	if blk[0] != 0 || blk[1] != 0 || blk[2] != 0 {
+		t.Errorf("transparent over black = (%d,%d,%d), want (0,0,0)", blk[0], blk[1], blk[2])
 	}
 }
 
 func TestJPEGEXIFOrientation(t *testing.T) {
+	requireFFmpeg(t)
+
 	dir := t.TempDir()
 	path := filepath.Join(dir, "rotated.jpg")
 
 	img := image.NewRGBA(image.Rect(0, 0, 32, 16))
+	for y := range 16 {
+		for x := range 32 {
+			c := color.RGBA{R: 255, A: 255}
+			if x >= 16 {
+				c = color.RGBA{B: 255, A: 255}
+			}
+			img.SetRGBA(x, y, c)
+		}
+	}
 	var raw bytes.Buffer
-	if err := jpeg.Encode(&raw, img, nil); err != nil {
+	if err := jpeg.Encode(&raw, img, &jpeg.Options{Quality: 95}); err != nil {
 		t.Fatal(err)
 	}
 	b := raw.Bytes()
@@ -91,204 +115,96 @@ func TestJPEGEXIFOrientation(t *testing.T) {
 	withExif.Write(app1.Bytes())
 	withExif.Write(b[2:])
 
-	if err := os.WriteFile(path, withExif.Bytes(), 0644); err != nil {
+	if err := os.WriteFile(path, withExif.Bytes(), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	decoded, err := DecodeImage(context.Background(), path)
+	ctx := t.Context()
+	info, err := Probe(ctx, path)
 	if err != nil {
-		t.Fatalf("DecodeImage(exif jpeg): %v", err)
+		t.Fatalf("Probe(exif jpeg): %v", err)
 	}
-	if decoded.Bounds().Dx() != 16 || decoded.Bounds().Dy() != 32 {
-		t.Fatalf("rotated jpeg size = %dx%d, want 16x32", decoded.Bounds().Dx(), decoded.Bounds().Dy())
+	if info.Width != 16 || info.Height != 32 {
+		t.Fatalf("rotated jpeg size = %dx%d, want 16x32", info.Width, info.Height)
+	}
+
+	rgb, err := DecodeFrame(ctx, path, 4, 8)
+	if err != nil {
+		t.Fatalf("DecodeFrame(exif jpeg): %v", err)
+	}
+	if rgb[0] < 200 || rgb[2] > 50 {
+		t.Errorf("top pixel = (%d,%d,%d), want red", rgb[0], rgb[1], rgb[2])
+	}
+	last := len(rgb) - 3
+	if rgb[last] > 50 || rgb[last+2] < 200 {
+		t.Errorf("bottom pixel = (%d,%d,%d), want blue", rgb[last], rgb[last+1], rgb[last+2])
 	}
 }
 
-func TestGIFAnimatedDetection(t *testing.T) {
+func TestProbeErrorsAndRotation(t *testing.T) {
+	requireFFmpeg(t)
+
+	ctx := t.Context()
 	dir := t.TempDir()
-	pal := color.Palette{color.Black, color.White}
-	frame1 := image.NewPaletted(image.Rect(0, 0, 8, 8), pal)
-	frame2 := image.NewPaletted(image.Rect(0, 0, 8, 8), pal)
 
-	staticPath := filepath.Join(dir, "static.gif")
-	f1, err := os.Create(staticPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := gif.EncodeAll(f1, &gif.GIF{Image: []*image.Paletted{frame1}, Delay: []int{0}}); err != nil {
-		_ = f1.Close()
-		t.Fatal(err)
-	}
-	_ = f1.Close()
-
-	animPath := filepath.Join(dir, "anim.gif")
-	f2, err := os.Create(animPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := gif.EncodeAll(f2, &gif.GIF{Image: []*image.Paletted{frame1, frame2}, Delay: []int{10, 10}}); err != nil {
-		_ = f2.Close()
-		t.Fatal(err)
-	}
-	_ = f2.Close()
-
-	ctx := context.Background()
-	if k, err := DetectKind(ctx, staticPath); err != nil || k != KindImage {
-		t.Fatalf("DetectKind(static.gif) = (%v, %v), want KindImage", k, err)
-	}
-	if k, err := DetectKind(ctx, animPath); err != nil || k != KindVideo {
-		t.Fatalf("DetectKind(anim.gif) = (%v, %v), want KindVideo", k, err)
-	}
-}
-
-func TestProbeAndStreamVideo(t *testing.T) {
-	if _, err := exec.LookPath("ffmpeg"); err != nil {
-		t.Skip("ffmpeg not installed")
-	}
-	if _, err := exec.LookPath("ffprobe"); err != nil {
-		t.Skip("ffprobe not installed")
-	}
-
-	dir := t.TempDir()
-	videoPath := filepath.Join(dir, "clip.mp4")
-
-	gen := exec.Command("ffmpeg",
+	audioPath := filepath.Join(dir, "audio.wav")
+	genAudio := exec.Command("ffmpeg",
 		"-hide_banner", "-v", "error",
-		"-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10:duration=0.5",
+		"-f", "lavfi", "-i", "sine=duration=0.2",
+		"file:"+audioPath,
+	)
+	if out, err := genAudio.CombinedOutput(); err != nil {
+		t.Fatalf("generate wav: %v (%s)", err, string(out))
+	}
+	if _, err := Probe(ctx, audioPath); err == nil {
+		t.Fatal("Probe(audio.wav) succeeded, want error")
+	}
+
+	txtPath := filepath.Join(dir, "plain.txt")
+	if err := os.WriteFile(txtPath, []byte("not media\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Probe(ctx, txtPath); err == nil {
+		t.Fatal("Probe(plain.txt) succeeded, want error")
+	}
+
+	sarPath := filepath.Join(dir, "sar.mp4")
+	genSAR := exec.Command("ffmpeg",
+		"-hide_banner", "-v", "error",
+		"-f", "lavfi", "-i", "color=c=blue:s=160x90:r=10:d=0.4,setsar=2/1",
 		"-pix_fmt", "yuv420p",
-		videoPath,
+		"file:"+sarPath,
 	)
-	if out, err := gen.CombinedOutput(); err != nil {
-		t.Fatalf("generate test mp4: %v (%s)", err, string(out))
+	if out, err := genSAR.CombinedOutput(); err != nil {
+		t.Fatalf("generate sar mp4: %v (%s)", err, string(out))
 	}
-
-	ctx := context.Background()
-	kind, err := DetectKind(ctx, videoPath)
-	if err != nil {
-		t.Fatalf("DetectKind(mp4): %v", err)
-	}
-	if kind != KindVideo {
-		t.Fatalf("DetectKind(mp4) = %v, want KindVideo", kind)
-	}
-
-	info, err := ProbeVideo(ctx, videoPath)
-	if err != nil {
-		t.Fatalf("ProbeVideo: %v", err)
-	}
-	if info.Width != 160 || info.Height != 90 {
-		t.Errorf("video dimensions = %dx%d, want 160x90", info.Width, info.Height)
-	}
-	if info.FPS < 9.5 || info.FPS > 10.5 {
-		t.Errorf("video FPS = %v, want ~10", info.FPS)
-	}
-
-	stream, err := OpenVideoStream(ctx, videoPath, 64, 32, VideoStreamOptions{TargetFPS: info.FPS})
-	if err != nil {
-		t.Fatalf("OpenVideoStream: %v", err)
-	}
-	defer stream.Close()
-
-	buf := make([]byte, stream.FrameSize())
-	frames := 0
-	for {
-		err := stream.ReadFrame(buf)
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			t.Fatalf("ReadFrame %d: %v", frames, err)
-		}
-		frames++
-	}
-	if frames != 5 {
-		t.Errorf("read %d frames, want 5", frames)
-	}
-
-	stillPath := filepath.Join(dir, "still_noext")
-	genStill := exec.Command("ffmpeg",
+	rotPath := filepath.Join(dir, "sar_rot.mp4")
+	genRot := exec.Command("ffmpeg",
 		"-hide_banner", "-v", "error",
-		"-f", "lavfi", "-i", "color=c=red:s=32x16:d=0.1",
-		"-frames:v", "1",
-		"-f", "image2", "-vcodec", "bmp",
-		stillPath,
+		"-display_rotation", "90",
+		"-i", "file:"+sarPath,
+		"-c", "copy",
+		"file:"+rotPath,
 	)
-	if out, err := genStill.CombinedOutput(); err != nil {
-		t.Fatalf("generate bmp still: %v (%s)", err, string(out))
-	}
-	if k, err := DetectKind(ctx, stillPath); err != nil || k != KindImage {
-		t.Fatalf("DetectKind(extensionless bmp) = (%v, %v), want KindImage", k, err)
-	}
-}
-
-func TestWhiteBGTransparentAnimatedGIF(t *testing.T) {
-	if _, err := exec.LookPath("ffmpeg"); err != nil {
-		t.Skip("ffmpeg not installed")
+	if out, err := genRot.CombinedOutput(); err != nil {
+		t.Fatalf("generate rotated mp4: %v (%s)", err, string(out))
 	}
 
-	dir := t.TempDir()
-	gifPath := filepath.Join(dir, "transparent.gif")
-
-	pal := color.Palette{color.Transparent, color.Black}
-	f1 := image.NewPaletted(image.Rect(0, 0, 16, 16), pal)
-	f2 := image.NewPaletted(image.Rect(0, 0, 16, 16), pal)
-	f3 := image.NewPaletted(image.Rect(0, 0, 16, 16), pal)
-	f, err := os.Create(gifPath)
+	info, err := Probe(ctx, rotPath)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Probe(sar_rot.mp4): %v", err)
 	}
-	if err := gif.EncodeAll(f, &gif.GIF{
-		Image: []*image.Paletted{f1, f2, f3},
-		Delay: []int{10, 10, 10},
-	}); err != nil {
-		_ = f.Close()
-		t.Fatal(err)
-	}
-	_ = f.Close()
-
-	for _, whiteBG := range []bool{false, true} {
-		stream, err := OpenVideoStream(context.Background(), gifPath, 16, 16, VideoStreamOptions{
-			TargetFPS: 10,
-			WhiteBG:   whiteBG,
-		})
-		if err != nil {
-			t.Fatalf("OpenVideoStream(WhiteBG=%v): %v", whiteBG, err)
-		}
-
-		buf := make([]byte, stream.FrameSize())
-		frames := 0
-		for {
-			err := stream.ReadFrame(buf)
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			if err != nil {
-				_ = stream.Close()
-				t.Fatalf("ReadFrame(WhiteBG=%v, %d): %v", whiteBG, frames, err)
-			}
-			if whiteBG {
-				if buf[0] < 250 || buf[1] < 250 || buf[2] < 250 {
-					t.Errorf("WhiteBG=true frame %d pixel 0 = (%d,%d,%d), want white", frames, buf[0], buf[1], buf[2])
-				}
-			} else {
-				if buf[0] > 5 || buf[1] > 5 || buf[2] > 5 {
-					t.Errorf("WhiteBG=false frame %d pixel 0 = (%d,%d,%d), want black", frames, buf[0], buf[1], buf[2])
-				}
-			}
-			frames++
-		}
-		_ = stream.Close()
-		if frames != 3 {
-			t.Errorf("WhiteBG=%v animated GIF produced %d frames, want 3", whiteBG, frames)
-		}
+	if info.Width != 90 || info.Height != 320 {
+		t.Fatalf("sar_rot.mp4 dimensions = %dx%d, want 90x320", info.Width, info.Height)
 	}
 }
 
-func TestSaveImageAndVideoWriter(t *testing.T) {
+func TestSaveImage(t *testing.T) {
 	dir := t.TempDir()
 
 	img := image.NewRGBA(image.Rect(0, 0, 28, 26))
-	for y := 0; y < 26; y++ {
-		for x := 0; x < 28; x++ {
+	for y := range 26 {
+		for x := range 28 {
 			img.SetRGBA(x, y, color.RGBA{R: 100, G: 180, B: 220, A: 255})
 		}
 	}
@@ -297,169 +213,22 @@ func TestSaveImageAndVideoWriter(t *testing.T) {
 		if err := SaveImage(outPath, img); err != nil {
 			t.Fatalf("SaveImage(%s): %v", name, err)
 		}
-		decoded, err := DecodeImage(context.Background(), outPath)
+		f, err := os.Open(outPath)
 		if err != nil {
-			t.Fatalf("DecodeImage(%s): %v", name, err)
+			t.Fatalf("Open(%s): %v", name, err)
 		}
-		if decoded.Bounds().Dx() != 28 || decoded.Bounds().Dy() != 26 {
-			t.Errorf("%s size = %v, want 28x26", name, decoded.Bounds())
+		var cfg image.Config
+		if strings.HasSuffix(name, ".jpg") {
+			cfg, err = jpeg.DecodeConfig(f)
+		} else {
+			cfg, err = png.DecodeConfig(f)
 		}
-	}
-
-	if _, err := exec.LookPath("ffmpeg"); err != nil {
-		t.Skip("ffmpeg not installed")
-	}
-	if _, err := exec.LookPath("ffprobe"); err != nil {
-		t.Skip("ffprobe not installed")
-	}
-
-	ctx := context.Background()
-	frame := make([]byte, 32*26*3)
-	for i := 0; i < len(frame); i += 3 {
-		frame[i], frame[i+1], frame[i+2] = 60, 200, 120
-	}
-
-	for _, name := range []string{"out.mp4", "out.gif"} {
-		outPath := filepath.Join(dir, name)
-		w, err := OpenVideoWriter(ctx, outPath, "", 32, 26, 10)
+		_ = f.Close()
 		if err != nil {
-			t.Fatalf("OpenVideoWriter(%s): %v", name, err)
+			t.Fatalf("DecodeConfig(%s): %v", name, err)
 		}
-		for i := 0; i < 4; i++ {
-			if err := w.WriteFrame(frame); err != nil {
-				w.Abort()
-				t.Fatalf("WriteFrame(%s, %d): %v", name, i, err)
-			}
+		if cfg.Width != 28 || cfg.Height != 26 {
+			t.Errorf("%s size = %dx%d, want 28x26", name, cfg.Width, cfg.Height)
 		}
-		if err := w.Close(); err != nil {
-			t.Fatalf("Close(%s): %v", name, err)
-		}
-		info, err := ProbeVideo(ctx, outPath)
-		if err != nil {
-			t.Fatalf("ProbeVideo(%s): %v", name, err)
-		}
-		if info.Width != 32 || info.Height != 26 {
-			t.Errorf("%s dimensions = %dx%d, want 32x26", name, info.Width, info.Height)
-		}
-	}
-}
-
-func TestMissingBinaryMessage(t *testing.T) {
-	t.Setenv("PATH", "")
-
-	dir := t.TempDir()
-	unknownPath := filepath.Join(dir, "clip")
-	if err := os.WriteFile(unknownPath, []byte("not-a-stdlib-image"), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	_, err := DetectKind(context.Background(), unknownPath)
-	if err == nil {
-		t.Fatal("expected missing binary error when PATH is empty")
-	}
-	if !strings.Contains(err.Error(), "https://ffmpeg.org/download.html") {
-		t.Errorf("error missing ffmpeg download hint: %v", err)
-	}
-}
-
-func TestVideoWriterErrorNoRaceAndAVIWithOpus(t *testing.T) {
-	if _, err := exec.LookPath("ffmpeg"); err != nil {
-		t.Skip("ffmpeg not installed")
-	}
-	if _, err := exec.LookPath("ffprobe"); err != nil {
-		t.Skip("ffprobe not installed")
-	}
-
-	ctx := context.Background()
-	dir := t.TempDir()
-
-	badOut := filepath.Join(dir, "missing_dir", "out.mp4")
-	w, err := OpenVideoWriter(ctx, badOut, "", 32, 28, 10)
-	if err != nil {
-		t.Fatalf("OpenVideoWriter: %v", err)
-	}
-	bigFrame := make([]byte, 32*28*3)
-	var writeErr error
-	for i := 0; i < 200; i++ {
-		if err := w.WriteFrame(bigFrame); err != nil {
-			writeErr = err
-			break
-		}
-	}
-	if writeErr == nil {
-		writeErr = w.Close()
-	} else {
-		w.Abort()
-	}
-	if writeErr == nil {
-		t.Fatal("expected error writing video to nonexistent directory")
-	}
-
-	opusWebm := filepath.Join(dir, "foo:bar.webm")
-	gen := exec.Command("ffmpeg",
-		"-hide_banner", "-v", "error",
-		"-f", "lavfi", "-i", "testsrc2=size=64x64:rate=10:duration=0.3",
-		"-f", "lavfi", "-i", "sine=frequency=440:duration=0.3",
-		"-c:v", "libvpx-vp9", "-c:a", "libopus",
-		"file:"+opusWebm,
-	)
-	if out, err := gen.CombinedOutput(); err != nil {
-		t.Fatalf("generate opus webm: %v (%s)", err, string(out))
-	}
-
-	if _, err := ProbeVideo(ctx, opusWebm); err != nil {
-		t.Fatalf("ProbeVideo(colon filename): %v", err)
-	}
-
-	aviOut := filepath.Join(dir, "out.avi")
-	aw, err := OpenVideoWriter(ctx, aviOut, opusWebm, 32, 28, 10)
-	if err != nil {
-		t.Fatalf("OpenVideoWriter(avi): %v", err)
-	}
-	for i := 0; i < 3; i++ {
-		if err := aw.WriteFrame(bigFrame); err != nil {
-			aw.Abort()
-			t.Fatalf("WriteFrame(avi, %d): %v", i, err)
-		}
-	}
-	if err := aw.Close(); err != nil {
-		t.Fatalf("Close(avi with opus audio): %v", err)
-	}
-	info, err := ProbeVideo(ctx, aviOut)
-	if err != nil {
-		t.Fatalf("ProbeVideo(avi): %v", err)
-	}
-	if info.Width != 32 || info.Height != 28 {
-		t.Errorf("avi dimensions = %dx%d, want 32x28", info.Width, info.Height)
-	}
-}
-
-func TestDecodeImageRejectsOversizedDimensions(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "huge.png")
-
-	var buf bytes.Buffer
-	buf.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
-	ihdr := make([]byte, 13)
-	binary.BigEndian.PutUint32(ihdr[0:4], 20000)
-	binary.BigEndian.PutUint32(ihdr[4:8], 20000)
-	ihdr[8] = 8
-	ihdr[9] = 2
-	var lenBuf [4]byte
-	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(ihdr)))
-	chunk := append([]byte("IHDR"), ihdr...)
-	var crcBuf [4]byte
-	binary.BigEndian.PutUint32(crcBuf[:], crc32.ChecksumIEEE(chunk))
-	buf.Write(lenBuf[:])
-	buf.Write(chunk)
-	buf.Write(crcBuf[:])
-
-	if err := os.WriteFile(path, buf.Bytes(), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	_, err := DecodeImage(context.Background(), path)
-	if err == nil || !strings.Contains(err.Error(), "image too large") {
-		t.Fatalf("DecodeImage(20000x20000) = %v, want image too large error", err)
 	}
 }
